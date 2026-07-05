@@ -2,15 +2,14 @@ using UnityEngine;
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using System.Linq;
 
 // cpu implementation of non-indexed marching cubes.
 public partial class MarchingCubesSW
 {
 	// Lists used for rebuilding the mesh.
-	List<Vector3> _vertexList = new List<Vector3>();
-	List<Vector2> _norm01 = new List<Vector2>();
-	List<Vector2> _norm2t = new List<Vector2>();
+	List<Vector3> _vertexList = new List<Vector3>(4096);
+	List<Vector2> _norm01 = new List<Vector2>(4096);
+	List<Vector2> _norm2t = new List<Vector2>(4096);
 
 	// pointer to the chunkData to be computed.
 	byte[] chunkData;
@@ -25,9 +24,18 @@ public partial class MarchingCubesSW
 
 	public MarchingCubesSW()
 	{
-		indicesConst = new int[64999];
-		for(int i = 0; i < indicesConst.Length; i++){
-			indicesConst[i] = i;
+	}
+	// Lazily built: only needed by RebuildMesh (editor/creation paths), not by the
+	// terrain extraction path which uses shared index buffers.
+	int[] IndicesConst{
+		get{
+			if(indicesConst == null){
+				indicesConst = new int[64999];
+				for(int i = 0; i < indicesConst.Length; i++){
+					indicesConst[i] = i;
+				}
+			}
+			return indicesConst;
 		}
 	}
 	public static int OneIndex(int x, int y, int z)
@@ -78,7 +86,7 @@ public partial class MarchingCubesSW
 		_mesh.subMeshCount = 1;
 		
 		int[] indices = new int[_vertexList.Count];
-		Array.Copy(indicesConst, indices, _vertexList.Count);
+		Array.Copy(IndicesConst, indices, _vertexList.Count);
 		_mesh.SetTriangles(indices, 0);
 
 		return _mesh;
@@ -140,7 +148,8 @@ public partial class MarchingCubesSW
 		if (val[6].Volume < VoxelTerrainConstants._isolevelInByte) cubeindex |= 64;
 		if (val[7].Volume < VoxelTerrainConstants._isolevelInByte) cubeindex |= 128;
 		// If there's nothing to build, then exit.
-		if (edgeTable[cubeindex] == 0)return;
+		int edges = edgeTable[cubeindex];
+		if (edges == 0)return;
 		
 		val[0].XYZ.x = px;
 		val[0].XYZ.y = py;
@@ -253,75 +262,75 @@ public partial class MarchingCubesSW
 
 		// Begin building the triangles from lookup tables.
 
-		if ((edgeTable[cubeindex] & 1) > 0)
+		if ((edges & 1) > 0)
 		{
 			vertlist[0] = VertexInterp(val[0], val[1]);
 			normlist[0] = normalInterp(tmpN[0], tmpN[1], val[0], val[1]);
 		
 		}
-		if ((edgeTable[cubeindex] & 2) > 0)
+		if ((edges & 2) > 0)
 		{
 			vertlist[1] = VertexInterp(val[1], val[2]);
 			normlist[1] = normalInterp(tmpN[1], tmpN[2], val[1], val[2]);
 		
 		}
-		if ((edgeTable[cubeindex] & 4) > 0)
+		if ((edges & 4) > 0)
 		{
 			vertlist[2] = VertexInterp(val[2], val[3]);
 			normlist[2] = normalInterp(tmpN[2], tmpN[3], val[2], val[3]);
 		
 		}
-		if ((edgeTable[cubeindex] & 8) > 0)
+		if ((edges & 8) > 0)
 		{
 			vertlist[3] = VertexInterp(val[3], val[0]);
 			normlist[3] = normalInterp(tmpN[3], tmpN[0], val[3], val[0]);
 		
 		}
-		if ((edgeTable[cubeindex] & 16) > 0)
+		if ((edges & 16) > 0)
 		{
 			vertlist[4] = VertexInterp(val[4], val[5]);
 			normlist[4] = normalInterp(tmpN[4], tmpN[5], val[4], val[5]);
 		
 		}
-		if ((edgeTable[cubeindex] & 32) > 0)
+		if ((edges & 32) > 0)
 		{
 			vertlist[5] = VertexInterp(val[5], val[6]);
 			normlist[5] = normalInterp(tmpN[5], tmpN[6], val[5], val[6]);
 		
 		}
-		if ((edgeTable[cubeindex] & 64) > 0)
+		if ((edges & 64) > 0)
 		{
 			vertlist[6] = VertexInterp(val[6], val[7]);
 			normlist[6] = normalInterp(tmpN[6], tmpN[7], val[6], val[7]);
 		
 		}
-		if ((edgeTable[cubeindex] & 128) > 0)
+		if ((edges & 128) > 0)
 		{
 			vertlist[7] = VertexInterp(val[7], val[4]);
 			normlist[7] = normalInterp(tmpN[7], tmpN[4], val[7], val[4]);
 		
 		}
 
-		if ((edgeTable[cubeindex] & 256) > 0)
+		if ((edges & 256) > 0)
 		{
 			vertlist[8] = VertexInterp(val[0], val[4]);
 			normlist[8] = normalInterp(tmpN[0], tmpN[4], val[0], val[4]);
 		
 		}
 
-		if ((edgeTable[cubeindex] & 512) > 0)
+		if ((edges & 512) > 0)
 		{
 			vertlist[9] = VertexInterp(val[1], val[5]);
 			normlist[9] = normalInterp(tmpN[1], tmpN[5], val[1], val[5]);
 		
 		}
-		if ((edgeTable[cubeindex] & 1024) > 0)
+		if ((edges & 1024) > 0)
 		{
 			vertlist[10] = VertexInterp(val[2], val[6]);
 			normlist[10] = normalInterp(tmpN[2], tmpN[6], val[2], val[6]);
 		
 		}
-		if ((edgeTable[cubeindex] & 2048) > 0)
+		if ((edges & 2048) > 0)
 		{
 			vertlist[11] = VertexInterp(val[3], val[7]);
 			normlist[11] = normalInterp(tmpN[3], tmpN[7], val[3], val[7]);

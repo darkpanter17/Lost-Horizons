@@ -2,110 +2,183 @@
 
 using UnityEngine;
 using System;
-using System.Linq;
 using System.Threading;
 using System.Collections;
 using System.Collections.Generic;
 
 public class SurfExtractorCpuMC : IVxSurfExtractor
 {
-	MarchingCubesSW swMarchingCubes;
-	byte[] _chunkDataBuffer;
-	byte[] _chunkDataToProceed = null;
+	// Per-worker meshing context so several chunks can be extracted in parallel.
+	class WorkerContext
+	{
+		public readonly MarchingCubesSW _mc = new MarchingCubesSW();
+		public readonly byte[] _chunkDataBuffer = new byte[VoxelTerrainConstants.VOXEL_ARRAY_LENGTH_VT];
+	}
+
+	const int c_maxWorkers = 6;
+
 	bool _bThreadOn;
-	Thread _threadMC = null;
-	
+	Thread[] _threadsMC = null;
+	AutoResetEvent _wakeEvent;
+	int _nReqsInProcess;
+
 	Dictionary<int,IVxSurfExtractReq> _reqList;
+	List<int> _invalidKeys;
 	List<IVxSurfExtractReq> _reqFinishedList;
-	IVxSurfExtractReq reqToProceed;
-	IVxSurfExtractReq PickReqToProceed(){
-		if(_reqList.Count == 0)			return null;
-		
-		// Remove those out of date.
-		foreach(var entry in _reqList.Where(kvp => kvp.Value.IsInvalid).ToList())
-		{
-			//Debug.Log("RemoveChunkInReq"+((SurfExtractReqMC)entry.Value)._chunkData.ChunkPosLod+":"
-			//          +((SurfExtractReqMC)entry.Value)._chunkStamp+"|"
-			//          +((SurfExtractReqMC)entry.Value)._chunkData.StampOfChnkUpdating);
-		    _reqList.Remove(entry.Key);
+	WorkerContext _mainCtx;	// used by the non-threaded path
+
+	static int WorkerCount{
+		get{
+			int n = SystemInfo.processorCount - 2;
+			if(n < 1)				n = 1;
+			if(n > c_maxWorkers)	n = c_maxWorkers;
+			return n;
 		}
-		
-		// Add to process
-		for(int curlod = 0; curlod <= LODOctreeMan.MaxLod; curlod++)
+	}
+
+	// Must be called with _reqList locked. Picks the highest priority (lowest lod)
+	// valid request and copies its volume data into the worker's buffer.
+	IVxSurfExtractReq PickReqToProceed(WorkerContext ctx){
+		if(_reqList.Count == 0)			return null;
+
+		// Remove those out of date and find the best candidate in a single pass.
+		_invalidKeys.Clear();
+		int bestKey = 0;
+		int bestPriority = int.MaxValue;
+		IVxSurfExtractReq bestReq = null;
+		foreach(KeyValuePair<int, IVxSurfExtractReq> pair in _reqList)
 		{
-			foreach(KeyValuePair<int, IVxSurfExtractReq> pair in _reqList)
+			if(pair.Value.IsInvalid)
 			{
-				if(pair.Value.Priority == curlod)
-				{
-					IVxSurfExtractReq req = pair.Value;
-					Array.Copy(req.VolumeData, _chunkDataBuffer, _chunkDataBuffer.Length);	
-					_chunkDataToProceed = _chunkDataBuffer;
-					_reqList.Remove(pair.Key);
-					return req;
-				}
+				_invalidKeys.Add(pair.Key);
+			}
+			else if(pair.Value.Priority < bestPriority)
+			{
+				bestPriority = pair.Value.Priority;
+				bestKey = pair.Key;
+				bestReq = pair.Value;
 			}
 		}
-		return null;
+		for(int i = 0; i < _invalidKeys.Count; i++)
+		{
+			_reqList.Remove(_invalidKeys[i]);
+		}
+
+		if(bestReq != null)
+		{
+			Array.Copy(bestReq.VolumeData, ctx._chunkDataBuffer, ctx._chunkDataBuffer.Length);
+			_reqList.Remove(bestKey);
+		}
+		return bestReq;
 	}
 	
 	// interfaces
-	public bool IsIdle{		get{	return _reqList.Count == 0 && _chunkDataToProceed == null;	}	}
-	public bool IsAllClear{	get{	return _reqList.Count == 0 && _chunkDataToProceed == null && _reqFinishedList.Count == 0;	}	}
+	public bool IsIdle{		get{	return _reqList.Count == 0 && _nReqsInProcess == 0;	}	}
+	public bool IsAllClear{	get{	return _reqList.Count == 0 && _nReqsInProcess == 0 && _reqFinishedList.Count == 0;	}	}
 	public bool Pause{		get;set;}
 	
 	public void Init(){
-		swMarchingCubes = new MarchingCubesSW();
-		_chunkDataBuffer = new byte[VoxelTerrainConstants.VOXEL_ARRAY_LENGTH_VT];
-		_chunkDataToProceed = null;
-		_reqList = new Dictionary<int,IVxSurfExtractReq>(); 
+		_reqList = new Dictionary<int,IVxSurfExtractReq>();
+		_invalidKeys = new List<int>();
 		_reqFinishedList = new List<IVxSurfExtractReq>();
+		_nReqsInProcess = 0;
 		Pause = false;
 
 #if MC_THREADING
-		_threadMC = new Thread(new ThreadStart(ThreadExec));
-		_threadMC.Start();
-#endif	
+		_wakeEvent = new AutoResetEvent(false);
+		StartThreads();
+#else
+		_mainCtx = new WorkerContext();
+#endif
+	}
+	void StartThreads()
+	{
+		_bThreadOn = true;
+		int nWorkers = WorkerCount;
+		_threadsMC = new Thread[nWorkers];
+		for(int i = 0; i < nWorkers; i++)
+		{
+			_threadsMC[i] = new Thread(new ThreadStart(ThreadExec));
+			_threadsMC[i].IsBackground = true;
+			_threadsMC[i].Start();
+		}
+	}
+	void StopThreads()
+	{
+		_bThreadOn = false;
+		if(_threadsMC == null)	return;
+		_wakeEvent.Set();
+		for(int i = 0; i < _threadsMC.Length; i++)
+		{
+			try{
+				_threadsMC[i].Join();
+			}
+			catch{
+				MonoBehaviour.print("[SurfMC_CPU]Thread stopped with exception");
+			}
+		}
+		_threadsMC = null;
 	}
 	private void ThreadExec()
 	{
-		_bThreadOn = true;
+		WorkerContext ctx = new WorkerContext();
 		while(_bThreadOn)
 		{
+			bool bWorked = false;
 			if(_reqList.Count > 0 && !Pause)
 			{
-				try{Exec();	}
+				try{	bWorked = ExecOne(ctx);	}
 				catch(Exception e){
 					Debug.LogError("[SurfMC_CPU]Error in thread:"+System.Environment.NewLine+e.ToString());
-					Recover();
 				}
 			}
-			Thread.Sleep(1);
+			if(!bWorked)
+			{
+				_wakeEvent.WaitOne(2);
+			}
+			else if(_reqList.Count > 0)
+			{
+				_wakeEvent.Set();	// there is more work: keep the other workers awake
+			}
 		}
-	}	
-	private void Recover()
-	{
-		//if(reqToProceed != null)	AddSurfExtractReq(reqToProceed);
-		reqToProceed = null;
+		_wakeEvent.Set();	// propagate shutdown to the remaining workers
 	}
 	public void Exec(){
-		reqToProceed = null;
+		if(_mainCtx == null)	_mainCtx = new WorkerContext();
+		ExecOne(_mainCtx);
+	}
+	bool ExecOne(WorkerContext ctx){
+		IVxSurfExtractReq reqToProceed;
 		lock(_reqList)
-			reqToProceed = PickReqToProceed();
-		if(reqToProceed == null)			return;
-		
-		swMarchingCubes.setInputChunkData(_chunkDataToProceed);
-		swMarchingCubes.Rebuild();
-		
-		SurfExtractReqMC req = reqToProceed as SurfExtractReqMC;
-		int chunkTotalVerts = swMarchingCubes.VertexList.Count;
-		if(chunkTotalVerts > 0)
 		{
-			req.FillOutData(swMarchingCubes.VertexList, swMarchingCubes.Norm01List, swMarchingCubes.Norm2tList, 0, chunkTotalVerts);
+			reqToProceed = PickReqToProceed(ctx);
+			if(reqToProceed != null)
+			{
+				Interlocked.Increment(ref _nReqsInProcess);
+			}
 		}
-		
-		lock(_reqFinishedList)
-			_reqFinishedList.Add(reqToProceed);
-		_chunkDataToProceed = null;
+		if(reqToProceed == null)			return false;
+
+		try
+		{
+			ctx._mc.setInputChunkData(ctx._chunkDataBuffer);
+			ctx._mc.Rebuild();
+
+			SurfExtractReqMC req = reqToProceed as SurfExtractReqMC;
+			int chunkTotalVerts = ctx._mc.VertexList.Count;
+			if(chunkTotalVerts > 0)
+			{
+				req.FillOutData(ctx._mc.VertexList, ctx._mc.Norm01List, ctx._mc.Norm2tList, 0, chunkTotalVerts);
+			}
+
+			lock(_reqFinishedList)
+				_reqFinishedList.Add(reqToProceed);
+		}
+		finally
+		{
+			Interlocked.Decrement(ref _nReqsInProcess);
+		}
+		return true;
 	}
 	private bool bNeedUpdateTrans = false;
 	public int  OnFin()
@@ -150,16 +223,20 @@ public class SurfExtractorCpuMC : IVxSurfExtractor
 		}
 		Pause = false;
 #if MC_THREADING
-		if(!IsIdle)
+		// Wait for the in-flight requests to drain so a Reset behaves like a full restart.
+		while(_nReqsInProcess > 0)
 		{
-			_bThreadOn = false;
-			_threadMC.Join();
-			_threadMC = new Thread(new ThreadStart(ThreadExec));
-			_threadMC.Start();
+			Thread.Sleep(1);
+		}
+		if(_threadsMC == null)
+		{
+			StartThreads();
 			Debug.Log("[SurfMC_CPU]Thread Reset");
 		}
 #endif	
-		_reqFinishedList.Clear();
+		lock(_reqFinishedList){
+			_reqFinishedList.Clear();
+		}
 	}
 	public void CleanUp()
 	{
@@ -167,22 +244,23 @@ public class SurfExtractorCpuMC : IVxSurfExtractor
 			_reqList.Clear();
 		}
 #if MC_THREADING
-		_bThreadOn = false;
-		try{
-			_threadMC.Join();
-			Debug.Log("[SurfMC_CPU]Thread stopped");
-		}
-		catch{
-			MonoBehaviour.print("[SurfMC_CPU]Thread stopped with exception");
-		}
+		StopThreads();
+		Debug.Log("[SurfMC_CPU]Threads stopped");
 #endif
-		_reqFinishedList.Clear();
+		lock(_reqFinishedList){
+			_reqFinishedList.Clear();
+		}
 	}
 	public bool AddSurfExtractReq(IVxSurfExtractReq req){
 		lock(_reqList){
 			_reqList[req.Signature] = req;
 		}
-		
+#if MC_THREADING
+		if(_wakeEvent != null)
+		{
+			_wakeEvent.Set();
+		}
+#endif
 		return true;
 	}
 }
