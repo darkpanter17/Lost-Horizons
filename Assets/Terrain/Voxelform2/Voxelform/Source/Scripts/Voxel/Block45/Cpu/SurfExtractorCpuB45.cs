@@ -2,7 +2,6 @@
 
 using UnityEngine;
 using System;
-using System.Linq;
 using System.Threading;
 using System.Collections;
 using System.Collections.Generic;
@@ -89,34 +88,43 @@ public class SurfExtractorCpuB45 : IVxSurfExtractor
 	Thread _threadB45 = null;
 	
 	Dictionary<int,IVxSurfExtractReq> _reqList;
+	List<int> _invalidKeys = new List<int>();
 	List<IVxSurfExtractReq> _reqFinishedList;
 	IVxSurfExtractReq reqToProceed;
 	IVxSurfExtractReq PickReqToProceed(){
 		if(_reqList.Count == 0)			return null;
-		
-		// Remove those out of date.
-		foreach(var entry in _reqList.Where(kvp => kvp.Value.IsInvalid).ToList())
-		{
-			_reqList.Remove(entry.Key);
-		}
 
-		// TODO : mod code for b45
-		// Add to process
-		for(int curlod = 0; curlod <= LODOctreeMan.MaxLod; curlod++)
+		// Remove those out of date and find the highest priority (lowest lod)
+		// request in a single allocation-free pass.
+		_invalidKeys.Clear();
+		int bestKey = 0;
+		int bestPriority = int.MaxValue;
+		IVxSurfExtractReq bestReq = null;
+		foreach(KeyValuePair<int, IVxSurfExtractReq> pair in _reqList)
 		{
-			foreach(KeyValuePair<int, IVxSurfExtractReq> pair in _reqList)
+			if(pair.Value.IsInvalid)
 			{
-				if(pair.Value.Priority == curlod)
-				{
-					IVxSurfExtractReq req = pair.Value;
-					Array.Copy(req.VolumeData, _chunkDataBuffer, _chunkDataBuffer.Length);	
-					_chunkDataToProceed = _chunkDataBuffer;
-					_reqList.Remove(pair.Key);
-					return req;
-				}
+				_invalidKeys.Add(pair.Key);
+			}
+			else if(pair.Value.Priority < bestPriority)
+			{
+				bestPriority = pair.Value.Priority;
+				bestKey = pair.Key;
+				bestReq = pair.Value;
 			}
 		}
-		return null;
+		for(int i = 0; i < _invalidKeys.Count; i++)
+		{
+			_reqList.Remove(_invalidKeys[i]);
+		}
+
+		if(bestReq != null)
+		{
+			Array.Copy(bestReq.VolumeData, _chunkDataBuffer, _chunkDataBuffer.Length);
+			_chunkDataToProceed = _chunkDataBuffer;
+			_reqList.Remove(bestKey);
+		}
+		return bestReq;
 	}
 
 	public bool IsIdle{		get{	return _reqList.Count == 0 && _chunkDataToProceed == null;	}	}
@@ -135,6 +143,7 @@ public class SurfExtractorCpuB45 : IVxSurfExtractor
 		
 		#if B45_THREADING
 		_threadB45 = new Thread(new ThreadStart(ThreadExec));
+		_threadB45.IsBackground = true;
 		_threadB45.Start();
 		#endif	
 	}
@@ -229,6 +238,7 @@ public class SurfExtractorCpuB45 : IVxSurfExtractor
 			_bThreadOn = false;
 			_threadB45.Join();
 			_threadB45 = new Thread(new ThreadStart(ThreadExec));
+			_threadB45.IsBackground = true;
 			_threadB45.Start();
 			Debug.Log("[SurfB45_CPU]Thread Reset");
 		}
